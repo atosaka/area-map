@@ -1,0 +1,7 @@
+// このファイルを config.js という名前で写し、自分のスクリプトのURLを書く。
+//
+// スクリプトのURL(Google Apps Script のウェブアプリのURL)。
+// 画面は、このURLを通してスプレッドシートを読み書きする。
+// Apps Script を「デプロイ」したときに表示される https://script.google.com/macros/s/…/exec を入れる
+// 設置先: (どのGoogleアカウントに置いたかを、あとで探せるように書いておく)
+const API = '';
