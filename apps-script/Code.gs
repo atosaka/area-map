@@ -5,9 +5,9 @@
  * シートは初回の呼び出しで自動的に作られる。
  *   無線通信感度地点 … 無線通信感度のタブの地点(1行に1地点)
  *   消防水利地点     … 消防水利のタブの地点(1行に1地点)
- *   更新履歴         … 更新される前の状態(誤って上書きしたときに戻せるように)。全タブ共通
- *   削除履歴         … 削除した地点。全タブ共通
- *   設定             … 設置ごとに変わる値(題名、地図の中心にする器具置場の緯度・経度、境界の出典、使うタブ)
+ *   無線通信感度履歴 … 無線通信感度の地点の、更新される前・削除される前の状態(1行に1回の操作)
+ *   消防水利履歴     … 消防水利の地点の、同じもの
+ *   設定            … 設置ごとに変わる値(題名、地図の中心にする器具置場の緯度・経度、境界の出典、使うタブ)
  *   境界             … 管内の境界線(1行に1点)
  *
  * 設置の手順は README.md を参照。
@@ -51,9 +51,7 @@ const CONFIG_TAB_HELP = 'チェックを入れると、このタブを画面に�
 const OLD_TABS_NAME = 'タブ';
 // 列や「設定」の項目を足すとき、「種別」の呼び名やシートの分け方を変えるときは、SCHEMA も変える
 // (すでにあるシートを、自動で新しい形に直すため。migrate を参照)
-const SCHEMA = '7';
-// 全タブ共通のシート(削除履歴)で使う列の並び
-const COMMON_HEAD = ['ID', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '登録日時', '登録者', '更新日時', '更新者', '容量'];
+const SCHEMA = '8';
 const SHEETS = {
   // 地点はタブごとのシートに分け、そのタブで使う列だけを持つ。
   // kinds はそのシートに入る種別(先頭が、種別が空欄のときの扱い)。種別が1つだけのシートは「種別」の列を持たない。
@@ -66,8 +64,6 @@ const SHEETS = {
     name: '消防水利地点', tab: '消防水利', kinds: ['hydrant', 'tank', 'box'],
     head: ['ID', '緯度', '経度', '種別', '容量', 'メモ', '登録日時', '登録者', '更新日時', '更新者'],
   },
-  history: { name: '更新履歴', head: ['地点ID', '上書きされた日時', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '入力日時', '入力者', '容量'] },
-  deleted: { name: '削除履歴', head: COMMON_HEAD.concat(['削除日時', '削除者']) },
   // 設置ごとに変わる値。「値」の列を手で書き換える
   config: {
     name: '設定',
@@ -84,8 +80,22 @@ const SHEETS = {
 };
 // 地点のシート(タブごと)
 const POINT_SHEETS = ['radio', 'water'];
+// 履歴のシート(タブごと)。地点を更新または削除するたびに、その前の状態を1行足す。
+// 列は、先頭の3つ(どの操作か、いつ、誰が)のあとに、地点のシートと同じ列が並ぶ
+const LOG_HEAD = ['操作', '操作日時', '操作者'];
+const LOG_UPDATE = '更新';
+const LOG_DELETE = '削除';
+function logKey(key) {
+  return key + 'Log';
+}
+POINT_SHEETS.forEach(function (key) {
+  SHEETS[logKey(key)] = { name: SHEETS[key].tab + '履歴', head: LOG_HEAD.concat(SHEETS[key].head) };
+});
 // 以前は、全タブの地点をこの1枚に入れていた。migrate が、タブごとのシートへ移す
 const OLD_POINTS_NAME = '地点';
+// 以前は、履歴を全タブ共通の2枚(更新と削除)に入れていた。migrate が、タブごとの履歴のシートへ移す
+const OLD_HISTORY_NAME = '更新履歴';
+const OLD_DELETED_NAME = '削除履歴';
 // 以前あった種別。器具置場の位置は「設定」シートに移したので、地点としては扱わない
 const OLD_BASE_LABEL = '器具置場';
 // 地点の種別。「種別」の列には右の名前で入れる。
@@ -102,7 +112,7 @@ function sheetOf(kind) {
   }
   return POINT_SHEETS[0];
 }
-// 「種別」の列の文字から種別を決める(全タブ共通のシート用)。空欄や知らない文字は、無線通信感度の地点として扱う
+// 「種別」の列の文字から種別を決める。空欄や知らない文字は、無線通信感度の地点として扱う
 function kindOf(label) {
   const s = String(label).trim();
   for (const k in KIND_LABEL) if (KIND_LABEL[k] === s) return k;
@@ -229,13 +239,8 @@ function handle(req) {
     if (sheetOf(p.kind) !== found.key) throw bad('別の地図の種類には変えられません');
     const replaced = now();
     checkRow(found);
-    // 更新前の状態を履歴に残す。入力日時・入力者は「その状態を書いた日時と人」
-    appendRows('history', [[
-      old.id, replaced, old.lat, old.lon, old.merit === null ? '' : old.merit, old.date, old.time, old.memo,
-      KIND_LABEL[old.kind],
-      old.updated || old.created || '', old.updated ? (old.updater || '') : (old.author || ''),
-      old.capacity === null ? '' : old.capacity,
-    ]]);
+    // 更新前の状態を履歴に残す
+    appendRows(logKey(found.key), [[LOG_UPDATE, replaced, name].concat(toRow(found.key, old))]);
     p.id = old.id;
     p.created = old.created;
     p.author = old.author;
@@ -246,7 +251,7 @@ function handle(req) {
   } else if (action === 'delete') {
     const found = findPoint(req.id);
     checkRow(found);
-    appendRows('deleted', [rowFor(COMMON_HEAD, found.point).concat([now(), name])]);
+    appendRows(logKey(found.key), [[LOG_DELETE, now(), name].concat(toRow(found.key, found.point))]);
     checkRow(found);
     sheet(found.key).deleteRow(found.row);
   } else {
@@ -338,7 +343,7 @@ function migrate() {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000); // 同時に動いて、同じ列を二重に差し込まないように
   try {
-    POINT_SHEETS.concat(['history', 'deleted']).forEach(function (key) {
+    POINT_SHEETS.concat(POINT_SHEETS.map(logKey)).forEach(function (key) {
       const def = SHEETS[key];
       const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(def.name);
       if (!sh) return; // まだないシートは、使うときに新しい見出しで作られる
@@ -371,6 +376,7 @@ function migrate() {
       }
     });
     moveOldPoints();
+    moveOldLogs();
     moveOldTabs();
     // 「設定」シートに、「(タブ名)を使う」の行を足す。
     // 1行もないとき(この行ができる前の版からの入れ替え)は、今までどおり全部出るよう、チェックありで足す。
@@ -424,9 +430,101 @@ function moveOldPoints() {
     });
     POINT_SHEETS.forEach(function (key) { if (rows[key]) appendRows(key, rows[key]); });
   }
-  let name = OLD_POINTS_NAME + '(移行済み)';
-  for (let n = 2; ss.getSheetByName(name); n++) name = OLD_POINTS_NAME + '(移行済み' + n + ')';
-  old.setName(name);
+  retire(old);
+}
+
+// 移し終えた以前のシートの名前に「(移行済み)」を付ける。同じ名前のシートがあれば、番号を付ける
+function retire(sh) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const base = sh.getName();
+  let name = base + '(移行済み)';
+  for (let n = 2; ss.getSheetByName(name); n++) name = base + '(移行済み' + n + ')';
+  sh.setName(name);
+}
+
+// 以前の「更新履歴」「削除履歴」(全タブ共通)の行を、タブごとの履歴のシートへ、操作の日時の順に移す。
+// 元のシートは消さず、名前を変えて残す(確かめたあと、手で消してよい)
+function moveOldLogs() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const oldHistory = ss.getSheetByName(OLD_HISTORY_NAME);
+  const oldDeleted = ss.getSheetByName(OLD_DELETED_NAME);
+  if (!oldHistory && !oldDeleted) return;
+  const trim = function (v) { return v === undefined ? '' : String(v).trim(); };
+  const get = function (v, t) { return v[t] === undefined ? '' : v[t]; };
+  // シートの行を、{ 見出し: 値 } の並びで読む。空の行は飛ばす
+  const read = function (sh) {
+    if (!sh || sh.getLastRow() < 2) return [];
+    const grid = sh.getRange(1, 1, sh.getLastRow(), Math.max(sh.getLastColumn(), 1)).getDisplayValues();
+    const head = grid[0].map(trim);
+    return grid.slice(1).filter(function (r) {
+      return r.some(function (c) { return trim(c) !== ''; });
+    }).map(function (r) {
+      const v = {};
+      head.forEach(function (t, i) { v[t] = r[i]; });
+      return v;
+    });
+  };
+  const deleted = read(oldDeleted);
+  // 以前の「更新履歴」は、更新前の状態を書いた日時と人を「入力日時」「入力者」の1組で持っていた。
+  // それが登録のときのものか、更新のときのものかを見分けるために、地点ごとの登録日時と登録者を調べておく
+  const born = {};
+  POINT_SHEETS.forEach(function (key) {
+    const at = SHEETS[key].head.indexOf('登録日時');
+    const by = SHEETS[key].head.indexOf('登録者');
+    dataRows(key).forEach(function (r) {
+      if (trim(r[0])) born[trim(r[0])] = { at: trim(r[at]), by: r[by] };
+    });
+  });
+  deleted.forEach(function (v) {
+    const id = trim(v['ID']);
+    if (id && !born[id]) born[id] = { at: trim(v['登録日時']), by: get(v, '登録者') };
+  });
+  const items = [];
+  const push = function (op, at, who, v) {
+    const label = trim(v['種別']);
+    if (label === OLD_BASE_LABEL) return; // 器具置場は「設定」シートに移したので、移さない
+    const kind = kindOf(label);
+    const key = sheetOf(kind);
+    items.push({
+      key: key, at: trim(at), order: items.length,
+      row: [op, trim(at), who].concat(SHEETS[key].head.map(function (t) {
+        return t === '種別' ? KIND_LABEL[kind] : get(v, t);
+      })),
+    });
+  };
+  read(oldHistory).forEach(function (v) {
+    const id = trim(v['地点ID']);
+    const at = trim(v['入力日時']);
+    const who = get(v, '入力者');
+    const b = born[id];
+    const w = {};
+    Object.keys(v).forEach(function (t) { w[t] = v[t]; });
+    w['ID'] = id;
+    if (b && b.at === at) {
+      w['登録日時'] = at;
+      w['登録者'] = who;
+    } else {
+      w['登録日時'] = b ? b.at : '';
+      w['登録者'] = b ? b.by : '';
+      w['更新日時'] = at;
+      w['更新者'] = who;
+    }
+    // 以前は、誰が書き換えたかを残していなかったので、操作者は空欄
+    push(LOG_UPDATE, v['上書きされた日時'], '', w);
+  });
+  deleted.forEach(function (v) { push(LOG_DELETE, v['削除日時'], get(v, '削除者'), v); });
+  items.sort(function (a, b) { return a.at < b.at ? -1 : a.at > b.at ? 1 : a.order - b.order; });
+  // 途中で止まってやり直したときに、同じ行を二重に入れないよう、移し先にある行を調べておく
+  const mark = function (r) { return trim(r[0]) + '|' + trim(r[1]) + '|' + trim(r[LOG_HEAD.length]); };
+  POINT_SHEETS.forEach(function (key) {
+    const have = {};
+    dataRows(logKey(key)).forEach(function (r) { have[mark(r)] = true; });
+    const rows = items.filter(function (it) { return it.key === key && !have[mark(it.row)]; })
+      .map(function (it) { return it.row; });
+    if (rows.length) appendRows(logKey(key), rows);
+  });
+  if (oldHistory) retire(oldHistory);
+  if (oldDeleted) retire(oldDeleted);
 }
 
 function dataRows(key) {
@@ -694,20 +792,19 @@ function toPublic(p) {
 // 地点ごとに、更新前の状態(新しいほうから MAX_HISTORY 件)を付ける
 function withHistory(points) {
   const by = {};
-  dataRows('history').forEach(function (r) {
-    const id = String(r[0]).trim();
-    const kind = kindOf(r[8]);
-    const lat = parseFloat(r[2]);
-    const lon = parseFloat(r[3]);
-    // 手で直されて読めなくなった行は飛ばす(そのまま返すと、画面で履歴が開けなくなる)
-    if (!isFinite(lat) || !isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return;
-    if (kind === 'point' && !/^[0-5]$/.test(String(r[4]).trim())) return;
-    (by[id] = by[id] || []).push({
-      lat: lat, lon: lon, kind: kind,
-      merit: kind === 'point' ? Number(r[4]) : null,
-      capacity: capacityOf(kind, r[11]),
-      memo: String(r[7]), date: String(r[5]).trim(), time: String(r[6]).trim(),
-      at: String(r[9]).trim(), name: String(r[10]).trim(), replaced: String(r[1]).trim(),
+  activeTabs().forEach(function (key) {
+    dataRows(logKey(key)).forEach(function (r) {
+      if (String(r[0]).trim() !== LOG_UPDATE) return;
+      // 手で直されて読めなくなった行は飛ばす(そのまま返すと、画面で履歴が開けなくなる)
+      const old = toPoint(key, r.slice(LOG_HEAD.length));
+      if (!old || !old.id) return;
+      // at と name は、その状態を書いた日時と人。replaced は、それが書き換えられた日時
+      (by[old.id] = by[old.id] || []).push({
+        lat: old.lat, lon: old.lon, kind: old.kind, merit: old.merit, capacity: old.capacity,
+        memo: old.memo, date: old.date, time: old.time,
+        at: old.updated || old.created, name: (old.updated ? old.updater : old.author) || '',
+        replaced: String(r[1]).trim(),
+      });
     });
   });
   points.forEach(function (p) {
