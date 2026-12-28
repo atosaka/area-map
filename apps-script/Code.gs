@@ -1,17 +1,19 @@
 /**
- * エリアマップ 保存用スクリプト(Google Apps Script)
+ * エリアマップ スクリプト(Google Apps Script)
  *
- * スプレッドシートに紐づけて使う。シートは初回の呼び出しで自動的に作られる。
- *   地点      … 現在の地点(1行に1地点)
- *   更新履歴  … 更新される前の状態(誤って上書きしたときに戻せるように)
- *   削除履歴  … 削除した地点
- *   設定      … 設置ごとに変わる値(地図の中心にする器具置場の緯度・経度、境界の出典)
- *   境界      … 管内の境界線(1行に1点)
+ * スプレッドシートに紐づけて使う。画面からの読み書きを受け付ける。
+ * シートは初回の呼び出しで自動的に作られる。
+ *   無線通信感度地点 … 無線通信感度のタブの地点(1行に1地点)
+ *   消防水利地点     … 消防水利のタブの地点(1行に1地点)
+ *   更新履歴         … 更新される前の状態(誤って上書きしたときに戻せるように)。全タブ共通
+ *   削除履歴         … 削除した地点。全タブ共通
+ *   設定             … 設置ごとに変わる値(題名、地図の中心にする器具置場の緯度・経度、境界の出典)
+ *   境界             … 管内の境界線(1行に1点)
  *
  * 設置の手順は README.md を参照。
  *
- * GET  -> {"ok": true, "points": [...]}  誰でも読める。登録者名・更新履歴は含めない
- * POST -> JSON {"password": "…", "action": "list" | "add" | "bulk" | "update" | "delete", "name": "入力した人", ...}
+ * GET  -> {"ok": true, "points": [...], "config": {...}}  誰でも読める。登録者名・更新履歴は含めない
+ * POST -> JSON {"password": "…", "action": "list" | "add" | "bulk" | "update" | "delete" | "forget", "name": "入力した人", ...}
  *         パスワードが合ったときだけ受け付け、登録者名・更新履歴を含む全データを返す
  */
 
@@ -42,14 +44,25 @@ const CONFIG_HOME_LON = '器具置場の経度';
 const CONFIG_BOUNDARY_SOURCE = '境界の出典';
 const CONFIG_TITLE = '題名';
 const MAX_TITLE = 40;
-// 列や「設定」の項目を足すときは SCHEMA も変える
-// (すでにあるシートに、足りない列や項目を自動で足すため。migrate を参照)
-const SCHEMA = '3';
-const POINT_HEAD = ['ID', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '登録日時', '登録者', '更新日時', '更新者', '容量'];
+// 列や「設定」の項目を足すとき、「種別」の呼び名やシートの分け方を変えるときは、SCHEMA も変える
+// (すでにあるシートを、自動で新しい形に直すため。migrate を参照)
+const SCHEMA = '5';
+// 全タブ共通のシート(削除履歴)で使う列の並び
+const COMMON_HEAD = ['ID', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '登録日時', '登録者', '更新日時', '更新者', '容量'];
 const SHEETS = {
-  points: { name: '地点', head: POINT_HEAD },
+  // 地点はタブごとのシートに分け、そのタブで使う列だけを持つ。
+  // kinds はそのシートに入る種別(先頭が、種別が空欄のときの扱い)。種別が1つだけのシートは「種別」の列を持たない。
+  // タブを足すときは、ここに1行足し、POINT_SHEETS と KIND_LABEL にも足す
+  radio: {
+    name: '無線通信感度地点', kinds: ['point'],
+    head: ['ID', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '登録日時', '登録者', '更新日時', '更新者'],
+  },
+  water: {
+    name: '消防水利地点', kinds: ['hydrant', 'tank', 'box'],
+    head: ['ID', '緯度', '経度', '種別', '容量', 'メモ', '登録日時', '登録者', '更新日時', '更新者'],
+  },
   history: { name: '更新履歴', head: ['地点ID', '上書きされた日時', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '入力日時', '入力者', '容量'] },
-  deleted: { name: '削除履歴', head: POINT_HEAD.concat(['削除日時', '削除者']) },
+  deleted: { name: '削除履歴', head: COMMON_HEAD.concat(['削除日時', '削除者']) },
   // 設置ごとに変わる値。「値」の列を手で書き換える
   config: {
     name: '設定',
@@ -64,16 +77,38 @@ const SHEETS = {
   // 管内の境界線。1行に1点。同じ区域の点を「順番」の順につないで線にする
   boundary: { name: '境界', head: ['区域', '順番', '緯度', '経度'] },
 };
+// 地点のシート(タブごと)
+const POINT_SHEETS = ['radio', 'water'];
+// 以前は、全タブの地点をこの1枚に入れていた。migrate が、タブごとのシートへ移す
+const OLD_POINTS_NAME = '地点';
+// 以前あった種別。器具置場の位置は「設定」シートに移したので、地点としては扱わない
+const OLD_BASE_LABEL = '器具置場';
 // 地点の種別。「種別」の列には右の名前で入れる。
-//   無線通信感度の地図: point(メリットあり)、base
-//   消防水利の地図:     hydrant、tank(容量 m³ を持てる)、box
-const KIND_LABEL = { point: '測定地点', base: '器具置場', hydrant: '消火栓', tank: '防火水槽', box: '初期消火箱' };
+//   無線通信感度の地図: point(メリットあり)
+//   消防水利の地図:     hydrant、tank(容量 m³ を持つ)、box
+const KIND_LABEL = { point: '無線通信感度', hydrant: '消火栓', tank: '防火水槽', box: '初期消火箱' };
+// 以前の呼び名。migrate が、今あるシートの「種別」を新しい呼び名に書き換える
+const OLD_KIND_LABEL = { '測定地点': 'point' };
 const MAX_CAPACITY = 100000;
-// 「種別」の列の文字から種別を決める。空欄や知らない文字は測定地点として扱う
+// 種別から、その地点を入れるシートを決める
+function sheetOf(kind) {
+  for (let i = 0; i < POINT_SHEETS.length; i++) {
+    if (SHEETS[POINT_SHEETS[i]].kinds.indexOf(kind) >= 0) return POINT_SHEETS[i];
+  }
+  return POINT_SHEETS[0];
+}
+// 「種別」の列の文字から種別を決める(全タブ共通のシート用)。空欄や知らない文字は、無線通信感度の地点として扱う
 function kindOf(label) {
   const s = String(label).trim();
   for (const k in KIND_LABEL) if (KIND_LABEL[k] === s) return k;
-  return 'point';
+  return OLD_KIND_LABEL[s] || 'point';
+}
+// 地点のシートの「種別」から種別を決める。そのシートに入らない種別、空欄、知らない文字は、
+// そのシートの先頭の種別として扱う(消防水利なら消火栓)
+function kindIn(key, label) {
+  const kinds = SHEETS[key].kinds;
+  const k = kindOf(label);
+  return kinds.indexOf(k) >= 0 ? k : kinds[0];
 }
 // 「容量」の列の文字を数値にする。防火水槽以外、空欄、読めない値は null
 function capacityOf(kind, v) {
@@ -162,18 +197,27 @@ function handle(req) {
   const name = String(req.name || '').trim().slice(0, 40);
   if (action === 'list') return;
   if (action === 'add') {
-    if (dataRows('points').length + 1 > MAX_POINTS) throw bad('登録件数の上限(' + MAX_POINTS + '件)を超えます');
-    appendRows('points', [toRow(newPoint(req.point, name))]);
+    if (countPoints() + 1 > MAX_POINTS) throw bad('登録件数の上限(' + MAX_POINTS + '件)を超えます');
+    const p = newPoint(req.point, name);
+    appendRows(sheetOf(p.kind), [toRow(sheetOf(p.kind), p)]);
   } else if (action === 'bulk') {
     const items = req.points;
     if (!Array.isArray(items) || !items.length) throw bad('取り込むデータがありません');
     if (items.length > MAX_BULK) throw bad('一度に取り込めるのは' + MAX_BULK + '件までです');
-    if (dataRows('points').length + items.length > MAX_POINTS) throw bad('登録件数の上限(' + MAX_POINTS + '件)を超えます');
-    appendRows('points', items.map(function (it) { return toRow(newPoint(it, name)); }));
+    if (countPoints() + items.length > MAX_POINTS) throw bad('登録件数の上限(' + MAX_POINTS + '件)を超えます');
+    // 先に全件を検証してから書く(途中の1件が不正なら、何も書かない)
+    const rows = {};
+    items.forEach(function (it) {
+      const p = newPoint(it, name);
+      const key = sheetOf(p.kind);
+      (rows[key] = rows[key] || []).push(toRow(key, p));
+    });
+    POINT_SHEETS.forEach(function (key) { if (rows[key]) appendRows(key, rows[key]); });
   } else if (action === 'update') {
     const found = findPoint(req.id);
     const old = found.point;
     const p = clean(req.point);
+    if (sheetOf(p.kind) !== found.key) throw bad('別の地図の種類には変えられません');
     const replaced = now();
     checkRow(found);
     // 更新前の状態を履歴に残す。入力日時・入力者は「その状態を書いた日時と人」
@@ -189,13 +233,13 @@ function handle(req) {
     p.updated = replaced;
     p.updater = name;
     checkRow(found);
-    writeRow('points', found.row, toRow(p));
+    writeRow(found.key, found.row, toRow(found.key, p));
   } else if (action === 'delete') {
     const found = findPoint(req.id);
     checkRow(found);
-    appendRows('deleted', [toRow(found.point).concat([now(), name])]);
+    appendRows('deleted', [rowFor(COMMON_HEAD, found.point).concat([now(), name])]);
     checkRow(found);
-    sheet('points').deleteRow(found.row);
+    sheet(found.key).deleteRow(found.row);
   } else {
     throw bad('不明な操作です');
   }
@@ -232,7 +276,8 @@ function clean(p) {
     if (!isFinite(capacity) || capacity <= 0 || capacity > MAX_CAPACITY) throw bad('容量は、0より大きい数値(m³)で指定してください');
     capacity = Math.round(capacity * 10) / 10;
   }
-  let date = String(p.date || '');
+  // 測定日・測定時刻は、無線通信感度の地点だけが持つ
+  let date = kind === 'point' ? String(p.date || '') : '';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) date = '';
   let time = String(p.time || '');
   if (!date || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) time = '';
@@ -277,7 +322,7 @@ function migrate() {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000); // 同時に動いて、同じ列を二重に差し込まないように
   try {
-    ['points', 'history', 'deleted'].forEach(function (key) {
+    POINT_SHEETS.concat(['history', 'deleted']).forEach(function (key) {
       const def = SHEETS[key];
       const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(def.name);
       if (!sh) return; // まだないシートは、使うときに新しい見出しで作られる
@@ -294,7 +339,22 @@ function migrate() {
         sh.getRange(1, i + 1).setValue(title).setFontWeight('bold');
         head = readHead();
       });
+      // 「種別」の以前の呼び名を、新しい呼び名に書き換える
+      const col = head.indexOf('種別') + 1;
+      const last = sh.getLastRow();
+      if (col > 0 && last >= 2) {
+        const range = sh.getRange(2, col, last - 1, 1);
+        let changed = false;
+        const next = range.getDisplayValues().map(function (r) {
+          const k = OLD_KIND_LABEL[String(r[0]).trim()];
+          if (!k) return [cell(r[0])];
+          changed = true;
+          return [KIND_LABEL[k]];
+        });
+        if (changed) range.setValues(next);
+      }
     });
+    moveOldPoints();
     // 「設定」シートに、あとから増えた項目の行を足す(値は空のまま)
     const conf = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.config.name);
     if (conf) {
@@ -306,6 +366,45 @@ function migrate() {
     lock.releaseLock();
   }
   cache.put('SCHEMA', SCHEMA, 21600);
+}
+
+// 以前の「地点」シート(全タブの地点が1枚に入っていた)の行を、タブごとのシートへ移す。
+// 元のシートは消さず、名前を変えて残す(確かめたあと、手で消してよい)
+function moveOldPoints() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const old = ss.getSheetByName(OLD_POINTS_NAME);
+  if (!old) return;
+  const last = old.getLastRow();
+  if (last >= 2) {
+    const grid = old.getRange(1, 1, last, Math.max(old.getLastColumn(), 1)).getDisplayValues();
+    const head = grid[0].map(function (v) { return String(v).trim(); });
+    // 途中で止まってやり直したときに、同じ地点を二重に入れないよう、移し先にあるIDを調べておく
+    const have = {};
+    POINT_SHEETS.forEach(function (key) {
+      have[key] = {};
+      dataRows(key).forEach(function (r) { if (String(r[0]).trim()) have[key][String(r[0]).trim()] = true; });
+    });
+    const rows = {};
+    grid.slice(1).forEach(function (r) {
+      if (r.every(function (c) { return String(c).trim() === ''; })) return;
+      const v = {};
+      head.forEach(function (t, i) { v[t] = r[i]; });
+      const label = String(v['種別'] === undefined ? '' : v['種別']).trim();
+      if (label === OLD_BASE_LABEL) return; // 器具置場は「設定」シートに移したので、移さない
+      const kind = kindOf(label);
+      const key = sheetOf(kind);
+      const id = String(v['ID'] === undefined ? '' : v['ID']).trim();
+      if (id && have[key][id]) return;
+      (rows[key] = rows[key] || []).push(SHEETS[key].head.map(function (t) {
+        if (t === '種別') return KIND_LABEL[kind];
+        return v[t] === undefined ? '' : v[t];
+      }));
+    });
+    POINT_SHEETS.forEach(function (key) { if (rows[key]) appendRows(key, rows[key]); });
+  }
+  let name = OLD_POINTS_NAME + '(移行済み)';
+  for (let n = 2; ss.getSheetByName(name); n++) name = OLD_POINTS_NAME + '(移行済み' + n + ')';
+  old.setName(name);
 }
 
 function dataRows(key) {
@@ -381,61 +480,94 @@ function writeRow(key, row, values) {
   sheet(key).getRange(row, 1, 1, values.length).setNumberFormat('@').setValues([values.map(cell)]);
 }
 
-function toRow(p) {
-  return [
-    p.id, p.lat, p.lon, p.merit === null ? '' : p.merit, p.date, p.time, p.memo,
-    KIND_LABEL[p.kind],
-    p.created || '', p.author || '', p.updated || '', p.updater || '',
-    p.capacity === null || p.capacity === undefined ? '' : p.capacity,
-  ];
+// 地点を、見出しの並び(head)に合わせた1行にする。その地点が持たない項目は空欄
+function rowFor(head, p) {
+  const blank = function (v) { return v === null || v === undefined ? '' : v; };
+  return head.map(function (t) {
+    switch (t) {
+      case 'ID': return blank(p.id);
+      case '緯度': return p.lat;
+      case '経度': return p.lon;
+      case 'メリット': return blank(p.merit);
+      case '測定日': return blank(p.date);
+      case '測定時刻': return blank(p.time);
+      case 'メモ': return blank(p.memo);
+      case '種別': return KIND_LABEL[p.kind];
+      case '容量': return blank(p.capacity);
+      case '登録日時': return blank(p.created);
+      case '登録者': return blank(p.author);
+      case '更新日時': return blank(p.updated);
+      case '更新者': return blank(p.updater);
+    }
+    return '';
+  });
 }
 
-// シートの1行を地点にする。緯度・経度・メリットが読めない行は null(画面には出さない)
-function toPoint(r) {
-  const lat = parseFloat(r[1]);
-  const lon = parseFloat(r[2]);
+function toRow(key, p) {
+  return rowFor(SHEETS[key].head, p);
+}
+
+// 地点のシートの1行を地点にする。緯度・経度・メリットが読めない行は null(画面には出さない)
+function toPoint(key, r) {
+  const v = {};
+  SHEETS[key].head.forEach(function (t, i) { v[t] = r[i] === undefined ? '' : r[i]; });
+  const text = function (t) { return v[t] === undefined ? '' : String(v[t]).trim(); };
+  const lat = parseFloat(v['緯度']);
+  const lon = parseFloat(v['経度']);
   if (!isFinite(lat) || !isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
-  const kind = kindOf(r[7]);
+  const kind = kindIn(key, text('種別'));
   let merit = null;
   if (kind === 'point') {
-    if (!/^[0-5]$/.test(String(r[3]).trim())) return null;
-    merit = Number(r[3]);
+    if (!/^[0-5]$/.test(text('メリット'))) return null;
+    merit = Number(text('メリット'));
   }
   const p = {
-    id: String(r[0]).trim(), lat: lat, lon: lon, kind: kind, merit: merit, capacity: capacityOf(kind, r[12]),
-    memo: String(r[6]), date: String(r[4]).trim(), time: String(r[5]).trim(),
-    created: String(r[8]).trim(), author: String(r[9]).trim(),
+    id: text('ID'), lat: lat, lon: lon, kind: kind, merit: merit, capacity: capacityOf(kind, text('容量')),
+    memo: v['メモ'] === undefined ? '' : String(v['メモ']), date: text('測定日'), time: text('測定時刻'),
+    created: text('登録日時'), author: text('登録者'),
   };
-  if (String(r[10]).trim()) {
-    p.updated = String(r[10]).trim();
-    p.updater = String(r[11]).trim();
+  if (text('更新日時')) {
+    p.updated = text('更新日時');
+    p.updater = text('更新者');
   }
   return p;
 }
 
-// 地点の一覧。fillIds=true のときは、シートに手で足された行(IDが空)にIDを振る
+// 地点の一覧(全タブ分)。fillIds=true のときは、シートに手で足された行(IDが空)にIDを振る
 function readPoints(fillIds) {
   const out = [];
-  dataRows('points').forEach(function (r, i) {
-    const p = toPoint(r);
-    if (!p) return;
-    if (!p.id && fillIds) {
-      p.id = Utilities.getUuid().replace(/-/g, '').slice(0, 12);
-      if (!p.created) p.created = now();
-      sheet('points').getRange(i + 2, 1).setNumberFormat('@').setValue(p.id);
-      sheet('points').getRange(i + 2, 9).setNumberFormat('@').setValue(p.created);
-    }
-    out.push(p);
+  POINT_SHEETS.forEach(function (key) {
+    const createdCol = SHEETS[key].head.indexOf('登録日時') + 1;
+    dataRows(key).forEach(function (r, i) {
+      const p = toPoint(key, r);
+      if (!p) return;
+      if (!p.id && fillIds) {
+        p.id = Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+        if (!p.created) p.created = now();
+        sheet(key).getRange(i + 2, 1).setNumberFormat('@').setValue(p.id);
+        sheet(key).getRange(i + 2, createdCol).setNumberFormat('@').setValue(p.created);
+      }
+      out.push(p);
+    });
   });
   return out;
 }
 
+// 登録済みの行数(全タブ分)
+function countPoints() {
+  return POINT_SHEETS.reduce(function (n, key) { return n + dataRows(key).length; }, 0);
+}
+
+// IDから地点を探す。key はその地点があるシート
 function findPoint(id) {
-  const rows = dataRows('points');
-  for (let i = 0; i < rows.length; i++) {
-    if (id && String(rows[i][0]).trim() === String(id)) {
-      const p = toPoint(rows[i]);
-      if (p) return { row: i + 2, point: p };
+  for (let k = 0; k < POINT_SHEETS.length; k++) {
+    const key = POINT_SHEETS[k];
+    const rows = dataRows(key);
+    for (let i = 0; i < rows.length; i++) {
+      if (id && String(rows[i][0]).trim() === String(id)) {
+        const p = toPoint(key, rows[i]);
+        if (p) return { key: key, row: i + 2, point: p };
+      }
     }
   }
   throw bad('対象の地点が見つかりません(すでに削除されたかもしれません)');
@@ -444,7 +576,7 @@ function findPoint(id) {
 // 書き込む直前に、その行がまだ同じ地点かを確かめる。
 // 探してから書くまでの間に、シートが手で並べ替えられたり行が消されたりすると、別の地点を書き換えてしまうため
 function checkRow(found) {
-  const id = String(sheet('points').getRange(found.row, 1, 1, 1).getDisplayValues()[0][0]).trim();
+  const id = String(sheet(found.key).getRange(found.row, 1, 1, 1).getDisplayValues()[0][0]).trim();
   if (id !== found.point.id) throw bad('シートが変更されたため、処理を中止しました。もう一度お試しください');
 }
 

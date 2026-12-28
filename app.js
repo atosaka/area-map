@@ -28,10 +28,11 @@ const SHED_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">'
 // 地図の種類(題名の横のタブ)。kinds は、その地図に出す地点の種別。
 // 種類を足すときは、ここに1行足し、種別の名前とアイコン(pinSpec)を用意する
 const MAPS = [
-  { key: 'radio', label: '無線通信感度', kinds: ['point', 'base'] },
+  { key: 'radio', label: '無線通信感度', kinds: ['point'] },
   { key: 'water', label: '消防水利', kinds: ['hydrant', 'tank', 'box'] },
 ];
-const KIND_LABEL = { point: '測定地点', base: BASE_LABEL, hydrant: '消火栓', tank: '防火水槽', box: '初期消火箱' };
+// 地点の種別。器具置場(base)は地点ではなく、「設定」シートの位置に絵を出すためだけに使う
+const KIND_LABEL = { point: '無線通信感度', hydrant: '消火栓', tank: '防火水槽', box: '初期消火箱' };
 // 防火水槽の容量(m³)のうち、ボタンで選べるようにする値
 const CAPACITY_PRESETS = [40, 60, 80, 100, 200];
 // 消防水利の地図に出す種別(専用の入力フォームを使う)
@@ -47,7 +48,7 @@ const curMap = () => MAPS.find((m) => m.key === mapKey);
 // いまの地図に出す地点だけを取り出す
 const shown = () => points.filter((p) => curMap().kinds.includes(p.kind));
 
-// 地点の丸いアイコンの中身(器具置場は小屋の絵、測定地点はメリットの数字、消防水利は「栓」「槽」「箱」の字)
+// 地点の丸いアイコンの中身(器具置場は小屋の絵、無線通信感度の地点はメリットの数字、消防水利は「栓」「槽」「箱」の字)
 function pinSpec(p) {
   if (p.kind === 'base') return { cls: 'base', html: SHED_SVG };
   if (p.kind === 'hydrant') return { cls: 'hyd', html: '栓' };
@@ -629,7 +630,6 @@ function openForm(latlng, p) {
     input.onchange = () => { hint.textContent = meritHint(m); };
     merits.append(el('label', {}, input, el('span', { className: 'm' + m }, String(m))));
   }
-  const isBase = el('input', { type: 'checkbox', checked: !!p && p.kind === 'base' });
   const date = el('input', {
     type: 'datetime-local',
     value: p ? (p.date ? p.date + 'T' + (p.time || '00:00') : '') : nowLocal(),
@@ -641,17 +641,6 @@ function openForm(latlng, p) {
   const cancel = el('button', { type: 'button', className: 'sp' }, 'キャンセル');
   cancel.onclick = () => map.closePopup();
 
-  const syncBase = () => {
-    merits.classList.toggle('off', isBase.checked);
-    for (const i of merits.querySelectorAll('input')) i.disabled = isBase.checked;
-    if (isBase.checked) hint.textContent = '器具置場(基地局側)として登録します';
-    else {
-      const c = merits.querySelector('input:checked');
-      hint.textContent = c ? meritHint(c.value) : 'メリットを選んでください';
-    }
-  };
-  isBase.onchange = syncBase;
-
   f.append(
     merits, hint,
     el('label', { className: 'fld' }, el('span', {}, '測定日時'), date),
@@ -659,18 +648,17 @@ function openForm(latlng, p) {
     el('label', { className: 'fld' }, el('span', {}, p ? '更新者' : '登録者'), who),
     err,
     el('div', { className: 'btns' }, saveBtn, cancel));
-  syncBase();
 
   f.onsubmit = async (ev) => {
     ev.preventDefault();
     const c = merits.querySelector('input:checked');
-    if (!isBase.checked && !c) { err.textContent = 'メリットを選んでください'; return; }
+    if (!c) { err.textContent = 'メリットを選んでください'; return; }
     if (!who.value.trim()) { err.textContent = (p ? '更新者' : '登録者') + 'の名前を入力してください'; who.focus(); return; }
     saveName(who.value.trim());
     const point = {
       lat: latlng.lat, lon: latlng.lng,
-      kind: isBase.checked ? 'base' : 'point',
-      merit: isBase.checked ? null : Number(c.value),
+      kind: 'point',
+      merit: Number(c.value),
       date: date.value.slice(0, 10), time: date.value.slice(11, 16), memo: memo.value,
     };
     err.textContent = '';
@@ -957,9 +945,9 @@ document.getElementById('btn-export').onclick = () => {
   // いま表示している地図の地点だけを書き出す
   let rows;
   if (mapKey === 'radio') {
-    rows = [['緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '登録者', '登録日時', '更新者', '更新日時']];
+    rows = [['緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '登録者', '登録日時', '更新者', '更新日時']];
     for (const p of shown()) {
-      rows.push([p.lat, p.lon, p.merit, p.date, p.time, p.memo, KIND_LABEL[p.kind], p.author, p.created, p.updater, p.updated]);
+      rows.push([p.lat, p.lon, p.merit, p.date, p.time, p.memo, p.author, p.created, p.updater, p.updated]);
     }
   } else {
     rows = [['緯度', '経度', '種類', '容量(m3)', 'メモ', '登録者', '登録日時', '更新者', '更新日時']];
