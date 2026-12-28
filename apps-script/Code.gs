@@ -7,7 +7,7 @@
  *   消防水利地点     … 消防水利のタブの地点(1行に1地点)
  *   更新履歴         … 更新される前の状態(誤って上書きしたときに戻せるように)。全タブ共通
  *   削除履歴         … 削除した地点。全タブ共通
- *   設定             … 設置ごとに変わる値(題名、地図の中心にする器具置場の緯度・経度、境界の出典)
+ *   設定             … 設置ごとに変わる値(題名、地図の中心にする器具置場の緯度・経度、境界の出典、使うタブ)
  *   境界             … 管内の境界線(1行に1点)
  *
  * 設置の手順は README.md を参照。
@@ -44,9 +44,14 @@ const CONFIG_HOME_LON = '器具置場の経度';
 const CONFIG_BOUNDARY_SOURCE = '境界の出典';
 const CONFIG_TITLE = '題名';
 const MAX_TITLE = 40;
+// 使うタブを選ぶ行の「項目」は、タブ名のあとにこれを付けた文字(例: 消防水利を使う)
+const CONFIG_TAB_SUFFIX = 'を使う';
+const CONFIG_TAB_HELP = 'チェックを入れると、このタブを画面に出す。「…を使う」の行の上下が、タブの順番になる';
+// 以前の版で、使うタブを選んでいたシート。migrate が「設定」シートに写して消す
+const OLD_TABS_NAME = 'タブ';
 // 列や「設定」の項目を足すとき、「種別」の呼び名やシートの分け方を変えるときは、SCHEMA も変える
 // (すでにあるシートを、自動で新しい形に直すため。migrate を参照)
-const SCHEMA = '5';
+const SCHEMA = '7';
 // 全タブ共通のシート(削除履歴)で使う列の並び
 const COMMON_HEAD = ['ID', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '登録日時', '登録者', '更新日時', '更新者', '容量'];
 const SHEETS = {
@@ -54,11 +59,11 @@ const SHEETS = {
   // kinds はそのシートに入る種別(先頭が、種別が空欄のときの扱い)。種別が1つだけのシートは「種別」の列を持たない。
   // タブを足すときは、ここに1行足し、POINT_SHEETS と KIND_LABEL にも足す
   radio: {
-    name: '無線通信感度地点', kinds: ['point'],
+    name: '無線通信感度地点', tab: '無線通信感度', kinds: ['point'],
     head: ['ID', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '登録日時', '登録者', '更新日時', '更新者'],
   },
   water: {
-    name: '消防水利地点', kinds: ['hydrant', 'tank', 'box'],
+    name: '消防水利地点', tab: '消防水利', kinds: ['hydrant', 'tank', 'box'],
     head: ['ID', '緯度', '経度', '種別', '容量', 'メモ', '登録日時', '登録者', '更新日時', '更新者'],
   },
   history: { name: '更新履歴', head: ['地点ID', '上書きされた日時', '緯度', '経度', 'メリット', '測定日', '測定時刻', 'メモ', '種別', '入力日時', '入力者', '容量'] },
@@ -119,6 +124,7 @@ function capacityOf(kind, v) {
 // ---------- 入口 ----------
 function doGet() {
   try {
+    tabsMemo = null;
     migrate();
     return json({ ok: true, points: readPoints(false).map(toPublic), config: readConfig() });
   } catch (e) {
@@ -161,6 +167,7 @@ function doPost(e) {
     return json({ ok: true });
   }
   try {
+    tabsMemo = null;
     migrate();
   } catch (err) {
     return failed(err);
@@ -199,6 +206,7 @@ function handle(req) {
   if (action === 'add') {
     if (countPoints() + 1 > MAX_POINTS) throw bad('登録件数の上限(' + MAX_POINTS + '件)を超えます');
     const p = newPoint(req.point, name);
+    checkTab(sheetOf(p.kind));
     appendRows(sheetOf(p.kind), [toRow(sheetOf(p.kind), p)]);
   } else if (action === 'bulk') {
     const items = req.points;
@@ -210,6 +218,7 @@ function handle(req) {
     items.forEach(function (it) {
       const p = newPoint(it, name);
       const key = sheetOf(p.kind);
+      checkTab(key);
       (rows[key] = rows[key] || []).push(toRow(key, p));
     });
     POINT_SHEETS.forEach(function (key) { if (rows[key]) appendRows(key, rows[key]); });
@@ -243,6 +252,11 @@ function handle(req) {
   } else {
     throw bad('不明な操作です');
   }
+}
+
+// 使わない設定のタブには、登録させない
+function checkTab(key) {
+  if (activeTabs().indexOf(key) < 0) throw bad('「' + SHEETS[key].tab + '」のタブは、使わない設定になっています');
 }
 
 function newPoint(raw, name) {
@@ -310,6 +324,8 @@ function sheet(key) {
     sh.getRange(1, 1, 1, def.head.length).setValues([def.head]).setFontWeight('bold');
     sh.setFrozenRows(1);
     if (def.rows) sh.getRange(2, 1, def.rows.length, def.head.length).setValues(def.rows);
+    // 新しく作った「設定」シートには、使うタブを選ぶ行も入れる(最初は全部使う)
+    if (key === 'config') addTabRows(POINT_SHEETS, true);
   }
   return sh;
 }
@@ -355,6 +371,12 @@ function migrate() {
       }
     });
     moveOldPoints();
+    moveOldTabs();
+    // 「設定」シートに、「(タブ名)を使う」の行を足す。
+    // 1行もないとき(この行ができる前の版からの入れ替え)は、今までどおり全部出るよう、チェックありで足す。
+    // すでにあるとき(あとの版でタブが増えた)は、知らないうちにタブが増えないよう、チェックなしで足す
+    const haveTabs = tabRows().map(function (t) { return t.key; });
+    addTabRows(POINT_SHEETS.filter(function (k) { return haveTabs.indexOf(k) < 0; }), haveTabs.length === 0);
     // 「設定」シートに、あとから増えた項目の行を足す(値は空のまま)
     const conf = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.config.name);
     if (conf) {
@@ -414,6 +436,84 @@ function dataRows(key) {
   return sh.getRange(2, 1, last - 1, SHEETS[key].head.length).getDisplayValues();
 }
 
+// ---------- タブ ----------
+// 画面に出すタブは、「設定」シートの「(タブ名)を使う」の行で選ぶ。
+// 「値」の列はチェックボックス。行どうしの上下が、タブの並びになる
+function tabItem(key) {
+  return SHEETS[key].tab + CONFIG_TAB_SUFFIX;
+}
+
+// 「設定」シートの末尾に、「(タブ名)を使う」の行を足す。「値」はチェックボックスにして、checked の状態にする
+function addTabRows(keys, checked) {
+  if (!keys.length) return;
+  const sh = sheet('config');
+  const start = sh.getLastRow() + 1;
+  const lack = start + keys.length - 1 - sh.getMaxRows();
+  if (lack > 0) sh.insertRowsAfter(sh.getMaxRows(), lack);
+  sh.getRange(start, 1, keys.length, 1).setNumberFormat('@')
+    .setValues(keys.map(function (key) { return [tabItem(key)]; }));
+  sh.getRange(start, 3, keys.length, 1).setNumberFormat('@')
+    .setValues(keys.map(function () { return [CONFIG_TAB_HELP]; }));
+  // チェックボックスにするセルは、「書式なしテキスト」を外しておく(文字の TRUE になって、チェックとして働かなくなるため)
+  const box = sh.getRange(start, 2, keys.length, 1).setNumberFormat('General').insertCheckboxes();
+  keys.forEach(function (key, i) {
+    const on = typeof checked === 'function' ? checked(key) : checked;
+    if (on) sh.getRange(start + i, 2).check();
+  });
+  return box;
+}
+
+// 「設定」シートの「(タブ名)を使う」の行。[{ key, on }] を、シートの並びのまま返す。重なった行は飛ばす
+function tabRows() {
+  const seen = {};
+  const out = [];
+  dataRows('config').forEach(function (r) {
+    const name = String(r[0]).trim();
+    const key = POINT_SHEETS.filter(function (k) { return tabItem(k) === name; })[0];
+    if (!key || seen[key]) return;
+    seen[key] = true;
+    out.push({ key: key, on: isChecked(r[1]) });
+  });
+  return out;
+}
+
+// チェックボックスは TRUE / FALSE と読める。手で「はい」と書いた場合も、チェックありとして扱う
+function isChecked(v) {
+  const s = String(v).trim().toUpperCase();
+  return s === 'TRUE' || s === 'はい';
+}
+
+// 以前の版は、使うタブを「タブ」という別のシートで選んでいた。その内容を「設定」シートに写して、シートを消す
+function moveOldTabs() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const old = ss.getSheetByName(OLD_TABS_NAME);
+  if (!old) return;
+  const have = tabRows().map(function (t) { return t.key; });
+  const last = old.getLastRow();
+  const on = {};
+  const keys = [];
+  (last >= 2 ? old.getRange(2, 1, last - 1, 2).getDisplayValues() : []).forEach(function (r) {
+    const name = String(r[0]).trim();
+    const key = POINT_SHEETS.filter(function (k) { return SHEETS[k].tab === name; })[0];
+    if (!key || have.indexOf(key) >= 0 || keys.indexOf(key) >= 0) return;
+    keys.push(key);
+    on[key] = isChecked(r[1]);
+  });
+  addTabRows(keys, function (key) { return on[key]; });
+  ss.deleteSheet(old);
+}
+
+// 使うタブ(地点のシートのキー)を、画面に出す順で返す。1つも選ばれていなければ、全部
+// (どのタブも出ない地図にならないように)。同じ呼び出しの中では、一度読んだ結果を使い回す
+let tabsMemo = null;
+function activeTabs() {
+  if (!tabsMemo) {
+    const on = tabRows().filter(function (t) { return t.on; }).map(function (t) { return t.key; });
+    tabsMemo = on.length ? on : POINT_SHEETS.slice();
+  }
+  return tabsMemo;
+}
+
 // 「設定」シートの内容。画面に渡してよいものだけを返す
 function readConfig() {
   const v = {};
@@ -426,6 +526,7 @@ function readConfig() {
     boundary: readBoundary(),
     boundarySource: (v[CONFIG_BOUNDARY_SOURCE] || '').slice(0, 100),
     title: (v[CONFIG_TITLE] || fileName()).slice(0, MAX_TITLE),
+    tabs: activeTabs(),
   };
 }
 
@@ -533,10 +634,10 @@ function toPoint(key, r) {
   return p;
 }
 
-// 地点の一覧(全タブ分)。fillIds=true のときは、シートに手で足された行(IDが空)にIDを振る
+// 地点の一覧(使うタブの分)。fillIds=true のときは、シートに手で足された行(IDが空)にIDを振る
 function readPoints(fillIds) {
   const out = [];
-  POINT_SHEETS.forEach(function (key) {
+  activeTabs().forEach(function (key) {
     const createdCol = SHEETS[key].head.indexOf('登録日時') + 1;
     dataRows(key).forEach(function (r, i) {
       const p = toPoint(key, r);
@@ -553,15 +654,16 @@ function readPoints(fillIds) {
   return out;
 }
 
-// 登録済みの行数(全タブ分)
+// 登録済みの行数(使うタブの分)
 function countPoints() {
-  return POINT_SHEETS.reduce(function (n, key) { return n + dataRows(key).length; }, 0);
+  return activeTabs().reduce(function (n, key) { return n + dataRows(key).length; }, 0);
 }
 
-// IDから地点を探す。key はその地点があるシート
+// IDから地点を探す(使うタブの中から)。key はその地点があるシート
 function findPoint(id) {
-  for (let k = 0; k < POINT_SHEETS.length; k++) {
-    const key = POINT_SHEETS[k];
+  const tabs = activeTabs();
+  for (let k = 0; k < tabs.length; k++) {
+    const key = tabs[k];
     const rows = dataRows(key);
     for (let i = 0; i < rows.length; i++) {
       if (id && String(rows[i][0]).trim() === String(id)) {

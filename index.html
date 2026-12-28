@@ -38,6 +38,8 @@
   header #tabs button { flex: none; padding: 4px 10px; font-size: 13px; border-radius: 14px; white-space: nowrap;
                         background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.45); }
   header #tabs button.on { background: #fff; color: #1f3a5f; border-color: #fff; font-weight: 600; }
+  /* タブが1つだけのとき: ボタンにせず、副題として名前だけを出す */
+  header #tabs .solo { font-size: 13px; white-space: nowrap; opacity: .9; }
   @media (max-width: 480px) { header #tabs button { padding: 3px 8px; font-size: 12px; } }
   header button:disabled { opacity: .5; }
   #main { flex: 1; min-height: 0; position: relative; display: flex; }

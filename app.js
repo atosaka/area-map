@@ -27,23 +27,33 @@ const SHED_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">'
 
 // 地図の種類(題名の横のタブ)。kinds は、その地図に出す地点の種別。
 // 種類を足すときは、ここに1行足し、種別の名前とアイコン(pinSpec)を用意する
-const MAPS = [
+const ALL_MAPS = [
   { key: 'radio', label: '無線通信感度', kinds: ['point'] },
   { key: 'water', label: '消防水利', kinds: ['hydrant', 'tank', 'box'] },
 ];
+// 実際に出すタブ(順番も含む)。スプレッドシートの「設定」シートで選ぶ。受け取るまでは全部
+let MAPS = ALL_MAPS.slice();
 // 地点の種別。器具置場(base)は地点ではなく、「設定」シートの位置に絵を出すためだけに使う
 const KIND_LABEL = { point: '無線通信感度', hydrant: '消火栓', tank: '防火水槽', box: '初期消火箱' };
 // 防火水槽の容量(m³)のうち、ボタンで選べるようにする値
 const CAPACITY_PRESETS = [40, 60, 80, 100, 200];
 // 消防水利の地図に出す種別(専用の入力フォームを使う)
-const WATER_KINDS = MAPS.find((m) => m.key === 'water').kinds;
-// いま表示している地図。URLの末尾(#water など)、前回見ていた地図、の順で決める
+const WATER_KINDS = ALL_MAPS.find((m) => m.key === 'water').kinds;
+// いま表示している地図。URLの末尾(#water など)、前回見ていた地図、の順で決める。
+// どちらもなければ(または、そのタブを出さない設定なら)、先頭のタブ
 const MAP_KEY = 'area-map-tab';
-let mapKey = MAPS[0].key;
+let wantKey = ''; // 開きたい地図(URLの末尾や、前回見ていた地図)
 try {
-  const want = location.hash.slice(1) || localStorage.getItem(MAP_KEY);
-  if (MAPS.some((m) => m.key === want)) mapKey = want;
+  wantKey = location.hash.slice(1) || localStorage.getItem(MAP_KEY) || '';
 } catch (e) { /* 覚えていなくても支障なし */ }
+let mapKey = MAPS[0].key;
+// 出すタブを決め直す。keys は出すタブの並び(空なら全部)
+function useTabs(keys) {
+  const list = keys.map((k) => ALL_MAPS.find((m) => m.key === k)).filter(Boolean);
+  MAPS = list.length ? list : ALL_MAPS.slice();
+  mapKey = MAPS.some((m) => m.key === wantKey) ? wantKey : MAPS[0].key;
+}
+useTabs([]);
 const curMap = () => MAPS.find((m) => m.key === mapKey);
 // いまの地図に出す地点だけを取り出す
 const shown = () => points.filter((p) => curMap().kinds.includes(p.kind));
@@ -87,8 +97,10 @@ function cleanSite(s) {
     home: h && isLatLon(h.lat, h.lon) ? { lat: h.lat, lon: h.lon } : null,
     boundary: { areas, source: typeof b.source === 'string' ? b.source.slice(0, 100) : '' },
     title: s && typeof s.title === 'string' ? s.title.trim().slice(0, 40) : '',
+    tabs: (s && Array.isArray(s.tabs) ? s.tabs : []).filter((k) => ALL_MAPS.some((m) => m.key === k)),
   };
 }
+let TABS = []; // 出すタブの並び(空なら全部)
 let HOME = null; // { lat, lon } または未設定(null)
 let BOUNDARY = { areas: [], source: '' }; // areas: [{ name: 区域, ring: [[緯度, 経度], ...] }]
 let TITLE = ''; // 画面の題名。未設定なら DEFAULT_TITLE を出す
@@ -101,6 +113,8 @@ try {
   HOME = saved.home;
   BOUNDARY = saved.boundary;
   TITLE = saved.title;
+  TABS = saved.tabs;
+  useTabs(TABS);
 } catch (e) { /* 覚えていなくても、スクリプトの応答を待てば表示できる */ }
 showTitle();
 // 器具置場からの距離の目安(m)
@@ -332,12 +346,16 @@ function applyConfig(c) {
     home: c.home,
     boundary: { areas: c.boundary, source: c.boundarySource },
     title: c.title,
+    tabs: c.tabs,
   });
   const text = JSON.stringify(next);
-  if (text === JSON.stringify({ home: HOME, boundary: BOUNDARY, title: TITLE })) return;
+  if (text === JSON.stringify({ home: HOME, boundary: BOUNDARY, title: TITLE, tabs: TABS })) return;
   HOME = next.home;
   BOUNDARY = next.boundary;
   TITLE = next.title;
+  TABS = next.tabs;
+  useTabs(TABS);
+  renderTabs();
   showTitle();
   try { localStorage.setItem(SITE_KEY, text); } catch (e) { /* 覚えられなくても支障なし */ }
   drawBoundary();
@@ -442,6 +460,8 @@ function render() {
 function renderTabs() {
   const box = document.getElementById('tabs');
   box.replaceChildren();
+  // タブが1つだけなら、切り替えるものがないので、名前だけを出す
+  if (MAPS.length === 1) { box.append(el('span', { className: 'solo' }, MAPS[0].label)); return; }
   for (const m of MAPS) {
     const b = el('button', { type: 'button', className: m.key === mapKey ? 'on' : '' }, m.label);
     b.setAttribute('aria-pressed', String(m.key === mapKey));
@@ -452,6 +472,7 @@ function renderTabs() {
 function setMap(key) {
   if (key === mapKey || !MAPS.some((m) => m.key === key)) return;
   mapKey = key;
+  wantKey = key;
   try { localStorage.setItem(MAP_KEY, key); } catch (e) { /* 覚えられなくても支障なし */ }
   // URLの末尾にも出す(そのURLを開くと、同じ地図が開く)。最初の地図のときは何も付けない
   history.replaceState(null, '', key === MAPS[0].key ? location.pathname + location.search : '#' + key);
